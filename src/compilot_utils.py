@@ -417,6 +417,13 @@ def annots_to_c_prog(program_annotations, anonymize_loop_names = False):
         lines.append('    '*prev_depth+'}')
         
         
+    temporaries = sorted(
+        info['buffer_id'] for info in program_annotations['buffers']['buffers_info'].values()
+        if info['argtype'] == 'temporary')
+    if temporaries:
+        lines.append('// Temporary buffers (internal to the program, neither inputs nor outputs): '
+                     + ', '.join(f'buf_{b}' for b in temporaries))
+
     loop_nest_str = '\n'.join(lines)
     
     if anonymize_loop_names:
@@ -443,6 +450,7 @@ def llm_sched_str_to_sched(llm_sched_str, program, program_annots, compute_block
     schedule = Schedule(program)
     llm_sched_str = llm_sched_str.replace(' ', '').replace('`','')
     llm_transfs = llm_sched_str.split('+')
+    expanded = set()  # (buffer, loop level) pairs already expanded
     for transf_idx,transf in enumerate(llm_transfs):
         if transf.count('.') != 1:
             raise InvalidScheduleError(
@@ -585,14 +593,85 @@ def llm_sched_str_to_sched(llm_sched_str, program, program_annots, compute_block
             loop_id = (real_comp_name,loop_level)
             new_optim = tiramisu_actions.Unrolling([loop_id,factor])
             schedule = validate_optim_and_add_to_schedule(schedule, new_optim, llm_transfs[:transf_idx+1])
+        elif transf_inst.lower().startswith('expand'):
+            transf_id = 'expand'
+            split_transf_params = _parse_call_args(
+                transf_inst, transf_id, 1, transf, 'comp_ID.Expand(L<level>)')
+            earlier = [t for t in llm_transfs[:transf_idx] if '.expand(' not in t.lower()]
+            if earlier:
+                raise InvalidScheduleError(
+                    f'"{transf}" cannot follow {earlier[0]}: expansion changes where values are '
+                    f'stored and works on the original loops, so put every Expand(...) at the '
+                    f'beginning of the schedule.')
+            loop_level = _parse_level(split_transf_params[0], real_comp_name, schedule, transf, comp_id)
+            anchors = _expansion_anchors(compute_blocks_IDs[comp_id], program_annots)
+            if not anchors:
+                raise InvalidScheduleError(
+                    f'Nothing to expand in "{transf}": {comp_id} writes no temporary buffer. '
+                    f'Only temporary buffers (listed under the loop nest) can be expanded.')
+            mapping = program_annots['buffers']['comp_buf_mapping']
+            for anchor in anchors:
+                # Two blocks writing the same buffer: expanding it along the
+                # same loop again changes nothing.
+                if (mapping[anchor], loop_level) in expanded:
+                    continue
+                expanded.add((mapping[anchor], loop_level))
+                new_optim = tiramisu_actions.Expansion([(anchor, loop_level)])
+                schedule = validate_optim_and_add_to_schedule(schedule, new_optim, llm_transfs[:transf_idx+1])
+        elif transf_inst.lower().startswith('distribute'):
+            transf_id = 'distribute'
+            split_transf_params = _parse_call_args(
+                transf_inst, transf_id, 1, transf, 'comp_ID.Distribute(L<level>)')
+            loop_level = _parse_level(split_transf_params[0], real_comp_name, schedule, transf, comp_id)
+            groups = _distribution_groups(real_comp_name, loop_level, schedule, compute_blocks_IDs)
+            if len(groups) < 2:
+                raise InvalidScheduleError(
+                    f'Nothing to distribute in "{transf}": loop L{loop_level} of {comp_id} has a '
+                    f'single body (one comp_ID block and no other nested loop). Distribute a loop '
+                    f'that contains several comp_ID blocks or nested loops.')
+            new_optim = tiramisu_actions.Distribution([(real_comp_name, loop_level)], groups)
+            schedule = validate_optim_and_add_to_schedule(schedule, new_optim, llm_transfs[:transf_idx+1])
         else:
             transf_name = transf_inst.split('(')[0]
             raise InvalidScheduleError(
                 f'Unknown transformation "{transf_name}" in "{transf}". Supported: Fuse, '
-                f'Interchange, Parallelize, Tile2D, Tile3D, Unroll, Skew, Reverse.')
+                f'Distribute, Expand, Interchange, Parallelize, Tile2D, Tile3D, Unroll, Skew, Reverse.')
 
 
     return schedule
+
+def _temporary_buffers(program_annots):
+    """Names of the buffers that are internal to the program (neither inputs nor
+    outputs); only these can be expanded."""
+    return {name for name, info in program_annots['buffers']['buffers_info'].items()
+            if info['argtype'] == 'temporary'}
+
+def _expansion_anchors(block_comps, program_annots):
+    """One computation of the block per distinct temporary buffer it writes."""
+    temporaries = _temporary_buffers(program_annots)
+    mapping = program_annots['buffers']['comp_buf_mapping']
+    anchors, seen = [], set()
+    for comp in block_comps:
+        buf = mapping.get(comp)
+        if buf in temporaries and buf not in seen:
+            seen.add(buf)
+            anchors.append(comp)
+    return anchors
+
+def _distribution_groups(real_comp_name, loop_level, schedule, compute_blocks_IDs):
+    """Groups of computations that each get their own copy of the loop when the
+    loop at `loop_level` enclosing `real_comp_name` is distributed: one group per
+    nested loop, and one per comp_ID block placed directly in the loop body (the
+    computations of a block always stay together)."""
+    tree = schedule.tree
+    iterator = tree.iterators[tree.get_iterator_of_computation(real_comp_name, loop_level).id]
+    groups = [list(tree.get_iterator_subtree_computations(child)) for child in iterator.child_iterators]
+    block_of = {comp: block for block, comps in compute_blocks_IDs.items() for comp in comps}
+    direct = {}
+    for comp in iterator.computations_list:
+        direct.setdefault(block_of.get(comp, comp), []).append(comp)
+    groups.extend(direct.values())
+    return groups
 
 # --- Loop-extent helpers and the over-unrolling guard ---
 def get_innermost_level(real_comp_name, schedule):
@@ -730,6 +809,9 @@ def _localize_illegality(llm_sched_str, tiramisu_program, annots, compute_blocks
                     individually_legal.append(t)
                 else:
                     individually_illegal.append(t)
+            except tiramisu_actions.CannotApplyException as e:
+                if 'illegal schedule prefix' in str(e):
+                    individually_illegal.append(t)
             except Exception:
                 # This single transformation can't be cleanly isolated; skip it.
                 continue
@@ -771,8 +853,15 @@ def get_compiler_response(llm_sched_str, tiramisu_program, annots, compute_block
         reason = lookup_res[3] if len(lookup_res) > 3 else _derive_log_reason(outcome_type, outcome_data, initial_exec_time)
         explored_scheds.append((llm_sched_str, outcome_type, True, outcome_data, reason))
         return message
+    illegal_prefix = False
     try:
         schedule = llm_sched_str_to_sched(llm_sched_str, tiramisu_program, annots, compute_blocks_IDs)
+    except tiramisu_actions.CannotApplyException as e:
+        # Fusion, distribution and tiling rebuild the loop tree from the
+        # compiler's AST, which is refused once the schedule so far is illegal.
+        if 'illegal schedule prefix' not in str(e):
+            raise
+        illegal_prefix = True
     except InvalidScheduleError as e:
         # A schedule that is syntactically/structurally invalid. Caught before any
         # compiler call and reported to the LLM with a precise, actionable reason.
@@ -799,7 +888,7 @@ def get_compiler_response(llm_sched_str, tiramisu_program, annots, compute_block
         update_lookup_file(llm_sched_str, prog_name, 'compiler_responses', (message, 'crash', traceback.format_exc(), reason))
         return message
     try:
-        is_legal = schedule.is_legal()
+        is_legal = False if illegal_prefix else schedule.is_legal()
     except Exception as e:
         reason = 'crashed: compiler crash during the legality check'
         explored_scheds.append((llm_sched_str, 'crash', False, traceback.format_exc(), reason))
