@@ -7,6 +7,7 @@
 #                                    (id = 1, 2, ... : the next one not yet in results/)
 #   ./run_medium5.sh -i 2         -> same, with extra args passed through to compilot.py
 #   ./run_medium5.sh my_run       -> experiment "my_run"
+# The run is detached into tmux (see below) so it survives SSH disconnects.
 # Every run without a name gets a fresh results folder, so nothing is skipped or reused
 # from earlier runs. To resume an interrupted run, pass its experiment name explicitly
 # (the part before "_<model>_T..."), e.g. ./run_medium5.sh medium5_main_a5b8f2a_1
@@ -30,6 +31,34 @@ else
     NAME="${PREFIX}_${ID}"
 fi
 echo "Experiment name: $NAME"
+
+# Survive SSH disconnects: unless we're already the detached copy (or DETACH=0),
+# relaunch this script inside a detached tmux session (nohup+setsid if tmux is
+# missing), logging everything to logs/<name>.log. Use DETACH=0 to run in the
+# foreground, e.g. for a quick smoke test.
+if [ -z "${COMPILOT_DETACHED:-}" ] && [ "${DETACH:-1}" != 0 ]; then
+    mkdir -p logs
+    LOG="logs/$NAME.log"
+    SESSION="${NAME//[.:]/_}"   # tmux session names can't contain . or :
+    CMD="$(printf '%q ' env COMPILOT_DETACHED=1 PYTHONUNBUFFERED=1 "./$(basename "$0")" "$NAME" "$@")"
+    if command -v tmux > /dev/null; then
+        if tmux has-session -t "=$SESSION" 2> /dev/null; then
+            echo "tmux session '$SESSION' already exists; is this experiment already running?" >&2
+            echo "Attach with: tmux attach -t $SESSION" >&2
+            exit 1
+        fi
+        tmux new-session -d -s "$SESSION" -c "$PWD" "$CMD 2>&1 | tee -a $(printf '%q' "$LOG")"
+        echo "Running in tmux session '$SESSION', logging to $LOG"
+        echo "  watch:  tail -f $LOG"
+        echo "  attach: tmux attach -t $SESSION   (detach again with Ctrl-b d)"
+    else
+        COMPILOT_DETACHED=1 PYTHONUNBUFFERED=1 nohup setsid "./$(basename "$0")" "$NAME" "$@" \
+            >> "$LOG" 2>&1 < /dev/null &
+        echo "tmux not found; running in background with nohup (pid $!), logging to $LOG"
+        echo "  watch:  tail -f $LOG"
+    fi
+    exit 0
+fi
 
 PYTHON=python
 [ -x .venv/bin/python ] && PYTHON=.venv/bin/python
