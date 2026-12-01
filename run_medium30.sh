@@ -3,14 +3,33 @@
 # Model and other settings come from config.yaml.
 #
 # Usage: ./run_medium30.sh [experiment_name] [extra compilot.py args...]
-#   e.g. ./run_medium30.sh                  -> experiment "medium30_test"
-#        ./run_medium30.sh my_run -i 2      -> experiment "my_run", run id 2
-# Re-running with the same experiment name resumes it (finished benchmarks are skipped).
+#   ./run_medium30.sh              -> new experiment "medium30_<branch>_<commit>_<id>"
+#                                    (id = 1, 2, ... : the next one not yet in results/)
+#   ./run_medium30.sh -i 2         -> same, with extra args passed through to compilot.py
+#   ./run_medium30.sh my_run       -> experiment "my_run"
+# Every run without a name gets a fresh results folder, so nothing is skipped or reused
+# from earlier runs. To resume an interrupted run, pass its experiment name explicitly
+# (the part before "_<model>_T..."), e.g. ./run_medium30.sh medium30_main_a5b8f2a_1
 set -euo pipefail
 cd "$(dirname "$0")"
 
-NAME="${1:-medium30_test}"
-[ $# -gt 0 ] && shift
+RESULTS_DIR="./results"   # keep in sync with base_results_dir in config.yaml
+
+if [ $# -gt 0 ] && [[ "$1" != -* ]]; then
+    NAME="$1"
+    shift
+else
+    BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo nogit)"
+    BRANCH="${BRANCH//\//-}"   # e.g. feature/x -> feature-x
+    COMMIT="$(git rev-parse --short HEAD 2>/dev/null || echo nocommit)"
+    PREFIX="medium30_${BRANCH}_${COMMIT}"
+    ID=1
+    while compgen -G "$RESULTS_DIR/${PREFIX}_${ID}_*" > /dev/null; do
+        ID=$((ID + 1))
+    done
+    NAME="${PREFIX}_${ID}"
+fi
+echo "Experiment name: $NAME"
 
 PYTHON=python
 [ -x .venv/bin/python ] && PYTHON=.venv/bin/python
