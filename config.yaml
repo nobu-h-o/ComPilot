@@ -38,7 +38,7 @@ openai_api_key: "${GEMINI_API_KEY}"
 # --- Environment paths ---
 # Directory of benchmark folders (each with a <name>_generator.cpp).
 # Quick test: 5 PolyBench MEDIUM kernels (2mm, heat3d, symm, syr2k, trisolv).
-benchmarks_dir: "./benchmarks/polybench_medium5/"
+benchmarks_dir: "${BENCHMARKS_DIR:-./benchmarks/polybench_medium5/}"   # run_medium5.sh / run_medium30.sh set BENCHMARKS_DIR
 # Full PolyBench suite (30 kernels; sizes: MINI, SMALL, MEDIUM, LARGE, XLARGE):
 # benchmarks_dir: "./benchmarks/polybench/MINI/"
 tiralib_dir: "./TiraLib/"             # path to a compiled TiraLib checkout

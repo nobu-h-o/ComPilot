@@ -51,7 +51,7 @@ All settings live in `config.yaml`. String values may reference environment vari
 | `base_url` | Base URL of the OpenAI-compatible API. |
 | `openai_api_key` | API key for the endpoint (defaults to `${ANTHROPIC_API_KEY}`; any non-empty string for most local servers). |
 | `interaction_mode` | `conversational` (default) or `compact` — see [Interaction modes](#interaction-modes). |
-| `benchmarks_dir` | Directory of benchmark folders; each `<name>/` must contain `<name>_generator.cpp`. The PolyBench kernels (from Tiramisu, see [`benchmarks/README.md`](benchmarks/README.md)) are included in `benchmarks/polybench/<SIZE>/` for sizes MINI, SMALL, MEDIUM, LARGE, XLARGE. The default is the 5-kernel quick-test set `benchmarks/polybench_medium5/`. |
+| `benchmarks_dir` | Directory of benchmark folders; each `<name>/` must contain `<name>_generator.cpp`. The PolyBench kernels (from Tiramisu, see [`benchmarks/README.md`](benchmarks/README.md)) are included in `benchmarks/polybench/<SIZE>/` for sizes MINI, SMALL, MEDIUM, LARGE, XLARGE. The default is the 5-kernel quick-test set `benchmarks/polybench_medium5/`; set the `BENCHMARKS_DIR` environment variable to use another directory. |
 | `tiralib_dir` | Path to a compiled TiraLib checkout. |
 | `lookup_dir_suffix` | Cache of already-tried schedules is stored under `lookup_dir_<suffix>/`. |
 | `base_results_dir` | Where results and checkpoints are written. |
@@ -86,16 +86,24 @@ To measure what the LLM contributes, uncomment `search_mode: random` in `config.
 
 Run all commands from the repository root.
 
-### Quick test (5 benchmarks)
+### Quick test scripts (MEDIUM, 5 or 30 benchmarks)
 
-`config.yaml` points `benchmarks_dir` at `benchmarks/polybench_medium5/` by default: five PolyBench MEDIUM kernels (`2mm`, `heat3d`, `symm`, `syr2k`, `trisolv`), which is a fast way to check the whole pipeline end to end:
+Two scripts at the repository root run the PolyBench MEDIUM kernels end to end, using the model and settings in `config.yaml` (and `.venv/bin/python` if it exists):
 
 ```bash
-cp .env.example .env          # first time only; fill in ANTHROPIC_API_KEY
-python src/compilot.py --experiment-name medium5_test
+cp .env.example .env    # first time only; fill in the API key for the model in config.yaml
+./run_medium5.sh        # 5 kernels (2mm, heat3d, symm, syr2k, trisolv), experiment "medium5_test"
+./run_medium30.sh       # all 30 MEDIUM kernels, experiment "medium30_test"
 ```
 
-For the full 30-kernel suite, switch `benchmarks_dir` in `config.yaml` to the commented-out `./benchmarks/polybench/MINI/` line (or another size directory) and use a new experiment name.
+The first argument sets the experiment name, and any further arguments are passed on to `src/compilot.py`, e.g. `./run_medium30.sh my_run --run-id 2`.
+
+The scripts choose the benchmarks through the `BENCHMARKS_DIR` environment variable, which `config.yaml` reads as `benchmarks_dir: "${BENCHMARKS_DIR:-./benchmarks/polybench_medium5/}"`. Running `compilot.py` directly without it uses the 5-kernel set:
+
+```bash
+python src/compilot.py --experiment-name medium5_test
+BENCHMARKS_DIR=./benchmarks/polybench/SMALL/ python src/compilot.py --experiment-name small_test   # another size
+```
 
 > Benchmarks already recorded in an experiment's results JSON, including ones that failed during setup, are skipped when the same experiment is re-run. To retry them, delete `results/<experiment folder>/` or use a new `--experiment-name`.
 
