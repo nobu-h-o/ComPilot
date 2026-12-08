@@ -78,6 +78,11 @@ os.environ['USE_RESPONSE_LOOKUP'] = "1" if config.get("use_response_lookup", Tru
 # (see compilot_utils.LOCALIZE_ILLEGALITY). Off by default: it adds one legality
 # check per component, which is noticeable on large programs.
 os.environ['LOCALIZE_ILLEGALITY'] = "1" if config.get("localize_illegality", False) else "0"
+# Explain why an illegal schedule is illegal: the violated dependency with a
+# concrete pair of iterations, the dependency carried by a parallelized loop, or
+# the transformation the compiler rejected (see compilot_utils.DETAILED_ILLEGALITY).
+# Off by default so the plain message stays available as a baseline.
+os.environ['DETAILED_ILLEGALITY'] = "1" if config.get("detailed_illegality", False) else "0"
 
 import compilot_utils
 from compilot_utils import (

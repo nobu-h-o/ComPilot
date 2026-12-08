@@ -76,4 +76,11 @@ use_response_lookup: true
 # legality check per component, so it is off by default (noticeable on large programs).
 localize_illegality: false
 
+# Explain why an illegal schedule is illegal instead of only saying that it violates
+# the program's data dependencies: which dependency it breaks (type, buffer, and a
+# concrete pair of iterations), which dependency a parallelized loop carries, or which
+# transformation the compiler rejected. Costs nothing extra (no additional legality
+# checks). Off by default so the plain message stays available as a baseline.
+detailed_illegality: false
+
 experiment_name: "compilot_run"

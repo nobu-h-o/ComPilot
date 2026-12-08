@@ -316,6 +316,14 @@ RESPONSE_LOOKUP_ENABLED = os.getenv("USE_RESPONSE_LOOKUP", "1") != "0"
 # on large programs, so it is off by default. Controlled by LOCALIZE_ILLEGALITY.
 LOCALIZE_ILLEGALITY = os.getenv("LOCALIZE_ILLEGALITY", "0") == "1"
 
+# When a schedule is illegal, explain why (see explain_illegality): the violated
+# dependency with a concrete pair of iterations, the dependency carried by a
+# parallelized loop, or the transformation the compiler rejected. The explanation
+# comes with the legality check itself, so it costs nothing extra. Off by default
+# so the plain message stays available as a baseline. Controlled by
+# DETAILED_ILLEGALITY.
+DETAILED_ILLEGALITY = os.getenv("DETAILED_ILLEGALITY", "0") == "1"
+
 logger = logging.getLogger(__name__)
 console_handler = logging.StreamHandler()
 console_handler.setFormatter(
@@ -448,6 +456,7 @@ def llm_sched_str_to_sched(llm_sched_str, program, program_annots, compute_block
     transformation and raising InvalidScheduleError with an actionable message on
     any malformed or structurally-invalid command."""
     schedule = Schedule(program)
+    schedule.action_transfs = []  # the LLM transformation behind each action, in order
     llm_sched_str = llm_sched_str.replace(' ', '').replace('`','')
     llm_transfs = llm_sched_str.split('+')
     expanded = set()  # (buffer, loop level) pairs already expanded
@@ -546,6 +555,7 @@ def llm_sched_str_to_sched(llm_sched_str, program, program_annots, compute_block
                     f'No valid skewing factors found for "{transf}"; try a different loop pair '
                     f'or drop the skewing.')
             factor1, factor2 = skewing_factors
+            _record_action_transf(schedule, transf)
             schedule.add_optimizations([tiramisu_actions.Skewing([loop_id1,loop_id2,factor1,factor2])])
 
         elif transf_inst.lower().startswith('tile2d'):
@@ -781,7 +791,9 @@ def update_lookup_file(llm_sched_str, prog_name, query_type, value):
         normalized_llm_sched_str = llm_sched_str.replace(' ', '').replace('`','')
         if query_type == 'initial_exec':
             lookup_dict[query_type] = value
-        elif normalized_llm_sched_str in lookup_dict[query_type]:
+        elif (normalized_llm_sched_str in lookup_dict[query_type]
+              and not (query_type == 'compiler_responses'
+                       and _is_other_mode_illegal_entry(lookup_dict[query_type][normalized_llm_sched_str]))):
             # Entry already present: two parallel runs collided on the same new
             # schedule. Keep the existing value (idempotent).
             pass
@@ -790,7 +802,190 @@ def update_lookup_file(llm_sched_str, prog_name, query_type, value):
         with open(prog_lookup_file, 'wb') as f:
             pickle.dump(lookup_dict, f)
 
+# --- Explaining why a schedule is illegal (DETAILED_ILLEGALITY) ---
+# The compiler reports a legality failure as a dict (see TiraLib's
+# ResultInterface.violation): the action that failed, or the whole-schedule check
+# that failed, with Tiramisu's reason. A violated dependence is described by one
+# concrete pair of iterations (source must run before sink), in the original
+# iteration space, plus their times in the transformed schedule. These helpers
+# turn that into a sentence in the terms the LLM sees: comp_IDs, the anonymized
+# loop names (a, b, ...), buf_N buffers and L<level> loop levels.
+
+_DEP_TYPE_NAMES = {'RAW': 'read-after-write', 'WAR': 'write-after-read', 'WAW': 'write-after-write'}
+
+
+def _loop_letters(program_annots):
+    """Original iterator name -> the letter the LLM sees (as in annots_to_c_prog)."""
+    loops = [e['name'] for e in get_program_preorder_traversal(program_annots)[1:] if e['type'] == 'loop']
+    return {orig: ascii_lowercase[d] for d, orig in enumerate(loops)}
+
+
+def _comp_block_of(comp_name, compute_blocks_IDs):
+    for block_id, comps in compute_blocks_IDs.items():
+        if comp_name in comps:
+            return block_id
+    return comp_name
+
+
+def _render_iteration(comp_name, iteration, program_annots, letters, compute_blocks_IDs):
+    """E.g. 'comp01(a=2, b=0)': the computation block and its loop values. In a
+    block with several statements, the statement is named by what it writes, e.g.
+    'comp00(a=0, b=0) [statement writing buf_2[a][b]]'."""
+    block_id = _comp_block_of(comp_name, compute_blocks_IDs)
+    comp = program_annots['computations'].get(comp_name)
+    if comp is None or len(comp['iterators']) != len(iteration):
+        return f'{block_id}{list(iteration)}'
+    # Iterators missing from `letters` are the dummy extent-1 loops hidden from the LLM.
+    values = [f'{letters[it]}={v}' for it, v in zip(comp['iterators'], iteration) if it in letters]
+    rendered = f'{block_id}({", ".join(values)})'
+    if len(compute_blocks_IDs.get(block_id, [])) > 1:
+        try:
+            access = isl_map_to_write_access_matrix(comp['write_access_relation'])
+            lhs = expression_str_to_c_expression(get_access_str_from_access_matrix(
+                comp['write_buffer_id'], access, comp['iterators']))
+            for orig, letter in letters.items():
+                lhs = re.sub(fr'\b{orig}\b', letter, lhs)
+            rendered += f' [statement writing {lhs}]'
+        except Exception:
+            pass
+    return rendered
+
+
+def _written_element(comp_name, iteration, program_annots):
+    """The buffer element (e.g. 'buf_2[3]') `comp_name` writes at `iteration`, or None."""
+    try:
+        comp = program_annots['computations'][comp_name]
+        access = isl_map_to_write_access_matrix(comp['write_access_relation'])
+        if any(len(row) != len(iteration) + 1 for row in access):
+            return None
+        indices = [int(sum(c * x for c, x in zip(row[:-1], iteration)) + row[-1]) for row in access]
+        return f"buf_{comp['write_buffer_id']}" + ''.join(f'[{i}]' for i in indices)
+    except Exception:
+        return None
+
+
+def _describe_dependence(dep, program_annots, letters, compute_blocks_IDs):
+    """(sentence, source_role, sink_role): what the dependence is, e.g. 'comp00(a=1)
+    writes buf_2[1], which comp01(a=1, b=0) reads (read-after-write dependency)',
+    and short names for its two ends ('the write', 'the read')."""
+    source = _render_iteration(dep['source'], dep['source_iter'], program_annots, letters, compute_blocks_IDs)
+    sink = _render_iteration(dep['sink'], dep['sink_iter'], program_annots, letters, compute_blocks_IDs)
+    dep_type = dep['type']
+    if dep_type == 'WAR':
+        element = _written_element(dep['sink'], dep['sink_iter'], program_annots) or 'a value'
+        what = f'{source} reads {element}, which {sink} then overwrites'
+        roles = ('the read', 'the overwrite')
+    elif dep_type == 'WAW':
+        element = _written_element(dep['source'], dep['source_iter'], program_annots) or 'the same element'
+        what = f'{source} and then {sink} both write {element}'
+        roles = ('the first write', 'the second write')
+    else:
+        element = _written_element(dep['source'], dep['source_iter'], program_annots) or 'a value'
+        what = f'{source} writes {element}, which {sink} reads'
+        roles = ('the write', 'the read')
+    return f'{what} ({_DEP_TYPE_NAMES.get(dep_type, dep_type)} dependency)', *roles
+
+
+def _where_order_flips(dep, source, sink):
+    """Where the transformed schedule puts `sink` before (or with) `source`. The
+    schedule dimensions are [0, s0, L0, s1, L1, s2, ...]: loop level l is dimension
+    2l+2 and the static (statement-order) dimension inside it is 2l+3."""
+    d = dep.get('first_diff_dim', -1)
+    if d < 0:
+        return f'the transformed schedule runs {sink} at the same time as {source}'
+    if d >= 2 and d % 2 == 0:
+        where = f'their order is inverted by loop L{(d - 2) // 2} of the transformed loop nest'
+    else:
+        level = (d - 3) // 2
+        where = ('their statement order is inverted at the top level' if level < 0 else
+                 f'their statement order is inverted inside loop L{level} of the transformed loop nest')
+    return f'the transformed schedule runs {sink} before {source}: {where}'
+
+
+def _parallelize_transf_for(comps, action_transfs, compute_blocks_IDs):
+    """The LLM's Parallelize command that tagged one of `comps`, if any."""
+    blocks = {_comp_block_of(c, compute_blocks_IDs) for c in comps}
+    for transf in action_transfs:
+        if '.parallelize(' in transf.lower() and transf.split('.')[0] in blocks:
+            return transf
+    return None
+
+
+def explain_illegality(violation, action_transfs, program_annots, compute_blocks_IDs):
+    """Turn the compiler's legality violation into (explanation, short_reason) for
+    the LLM, or None if it can't be explained. `action_transfs[i]` is the LLM
+    transformation behind the schedule's i-th action."""
+    if not violation:
+        return None
+    letters = _loop_letters(program_annots)
+    reason = violation.get('reason') or {}
+    dep = reason.get('dependence')
+
+    transf = None
+    if violation.get('stage') == 'action':
+        index = violation.get('action_index', -1)
+        transf = action_transfs[index] if 0 <= index < len(action_transfs) else None
+
+    if reason.get('kind') == 'parallel':
+        level = reason.get('level')
+        transf = transf or _parallelize_transf_for(reason.get('comps', []), action_transfs, compute_blocks_IDs)
+        subject = f'{transf}' if transf else f'Parallelizing loop L{level}'
+        if violation.get('stage') == 'final':
+            context = (f'{subject} was legal where it was applied, but after the later transformations '
+                       f'the parallel loop L{level} carries a dependency')
+        else:
+            context = f'{subject} is illegal: loop L{level} carries a dependency'
+        if dep:
+            what, _, _ = _describe_dependence(dep, program_annots, letters, compute_blocks_IDs)
+            explanation = (f'{context}: {what}, and the two run in different iterations of the '
+                           f'parallel loop, so they could run concurrently.')
+            short = f'{subject} carries a {dep["type"]} dependency'
+        else:
+            explanation = f'{context} between its iterations.'
+            short = f'{subject} carries a dependency'
+        return explanation, short
+
+    if reason.get('kind') == 'dependency' and dep:
+        what, source, sink = _describe_dependence(dep, program_annots, letters, compute_blocks_IDs)
+        flip = _where_order_flips(dep, source, sink)
+        prefix = f'{transf} breaks a dependency: ' if transf else 'Violated dependency: '
+        explanation = f'{prefix}{what}, so {source} must run first, but {flip}.'
+        block_pair = f'{_comp_block_of(dep["source"], compute_blocks_IDs)}->{_comp_block_of(dep["sink"], compute_blocks_IDs)}'
+        short = f'violates a {dep["type"]} dependency {block_pair}'
+        return explanation, short
+
+    if transf:
+        kind = (violation.get('action') or ' ')[0]
+        if kind == 'F':
+            return (f'{transf} cannot be applied legally: no shift of the fused loops respects the data '
+                    f'dependencies between the two computations.', f'{transf} has no legal fusion')
+        if kind == 'U':
+            return (f'{transf} cannot be applied: the loop\'s bounds are piecewise (a min/max of several '
+                    f'expressions, e.g. after tiling by a factor that does not divide the loop\'s trip count), '
+                    f'and only loops with single affine bounds can be unrolled.',
+                    f'{transf} has piecewise loop bounds')
+        if kind == 'S':
+            return (f'{transf} cannot be applied: no skewing factors make it legal.',
+                    f'{transf} has no legal skewing factors')
+        if kind == 'E':
+            return (f'{transf} cannot be applied: the buffer cannot be expanded along this loop.',
+                    f'{transf} cannot expand the buffer')
+        return f'{transf} failed the compiler\'s legality check.', f'{transf} rejected'
+    return None
+
+
 # --- Compiler backend and feedback generation ---
+def _is_other_mode_illegal_entry(entry):
+    """Whether a cached compiler response is an 'illegal' message written with the
+    other DETAILED_ILLEGALITY setting. Its wording differs, so it must not be reused:
+    the schedule is re-checked (a legality check only, nothing is executed) and the
+    entry rewritten. Entries are (message, outcome_type, outcome_data, log_reason
+    [, detailed]); entries without the flag predate detailed messages."""
+    if entry[1] != 'illegal':
+        return False
+    detailed = entry[4] if len(entry) > 4 else False
+    return detailed != DETAILED_ILLEGALITY
+
 def _localize_illegality(llm_sched_str, tiramisu_program, annots, compute_blocks_IDs):
     """For a compound schedule found illegal, help the LLM localize the culprit by
     legality-checking each of its transformations on its own. Returns a short
@@ -847,13 +1042,15 @@ def get_compiler_response(llm_sched_str, tiramisu_program, annots, compute_block
     # `log_reason` is a short, display-ready factual outcome used by the compact-mode
     # exploration log (guidance is added once, not repeated per entry).
     prog_name = tiramisu_program.name
-    if (lookup_res := check_in_lookup_file(llm_sched_str, prog_name, 'compiler_responses')) != 'Not found':
+    if ((lookup_res := check_in_lookup_file(llm_sched_str, prog_name, 'compiler_responses')) != 'Not found'
+            and not _is_other_mode_illegal_entry(lookup_res)):
         logger.debug(f'Response for {llm_sched_str} retrieved from lookup.')
         message, outcome_type, outcome_data = lookup_res[:3]
         reason = lookup_res[3] if len(lookup_res) > 3 else _derive_log_reason(outcome_type, outcome_data, initial_exec_time)
         explored_scheds.append((llm_sched_str, outcome_type, True, outcome_data, reason))
         return message
     illegal_prefix = False
+    violation, action_transfs = None, []
     try:
         schedule = llm_sched_str_to_sched(llm_sched_str, tiramisu_program, annots, compute_blocks_IDs)
     except tiramisu_actions.CannotApplyException as e:
@@ -862,6 +1059,8 @@ def get_compiler_response(llm_sched_str, tiramisu_program, annots, compute_block
         if 'illegal schedule prefix' not in str(e):
             raise
         illegal_prefix = True
+        violation = getattr(e, 'violation', None)
+        action_transfs = getattr(e, 'action_transfs', [])
     except InvalidScheduleError as e:
         # A schedule that is syntactically/structurally invalid. Caught before any
         # compiler call and reported to the LLM with a precise, actionable reason.
@@ -934,14 +1133,35 @@ def get_compiler_response(llm_sched_str, tiramisu_program, annots, compute_block
             return message
 
     else:
-        reason = 'illegal: violates the program\'s data dependencies'
-        explored_scheds.append((llm_sched_str, 'illegal', False, None, reason))
         localization_hint = (_localize_illegality(llm_sched_str, tiramisu_program, annots, compute_blocks_IDs)
                              if LOCALIZE_ILLEGALITY else '')
-        message = (f'"{llm_sched_str}" is illegal: it violates the program\'s data dependencies, so '
-                   f'it was not executed.{localization_hint} Revoke or replace the responsible '
-                   f'transformation(s), or reorder them.')
-        update_lookup_file(llm_sched_str, prog_name, 'compiler_responses', (message, 'illegal', None, reason))
+        explained = None
+        if DETAILED_ILLEGALITY:
+            if not illegal_prefix:
+                violation = getattr(schedule, 'legality_violation', None)
+                action_transfs = getattr(schedule, 'action_transfs', [])
+            try:
+                explained = explain_illegality(violation, action_transfs, annots, compute_blocks_IDs)
+            except Exception:
+                logger.exception(f'Could not explain why "{llm_sched_str}" is illegal: {violation}')
+        if explained:
+            explanation, short_reason = explained
+            # An illegal prefix stops the schedule early: say where, unless it is the whole schedule.
+            normalized_transfs = llm_sched_str.replace(' ', '').replace('`', '').split('+')
+            if illegal_prefix and action_transfs and action_transfs[-1] != normalized_transfs[-1]:
+                explanation = f'The schedule is already illegal up to {action_transfs[-1]}. {explanation}'
+            reason = f'illegal: {short_reason}'
+            message = (f'"{llm_sched_str}" is illegal, so it was not executed. {explanation}'
+                       f'{localization_hint} Revoke or replace the responsible transformation(s), '
+                       f'or reorder them.')
+        else:
+            reason = 'illegal: violates the program\'s data dependencies'
+            message = (f'"{llm_sched_str}" is illegal: it violates the program\'s data dependencies, so '
+                       f'it was not executed.{localization_hint} Revoke or replace the responsible '
+                       f'transformation(s), or reorder them.')
+        explored_scheds.append((llm_sched_str, 'illegal', False, None, reason))
+        update_lookup_file(llm_sched_str, prog_name, 'compiler_responses',
+                           (message, 'illegal', None, reason, DETAILED_ILLEGALITY))
         return message
 
 
@@ -1238,10 +1458,24 @@ def has_tiling_above_parallelized_loops(prev_schedule, new_optim, llm_transfs):
                 raise InvalidScheduleError(f'Tiling {llm_transfs[-1]} cannot target levels above a parallelized loop ({llm_transfs[i]}); reorder them.')
     return False
 
+def _record_action_transf(schedule, transf):
+    """Remember that the next action added to `schedule` comes from the LLM
+    transformation `transf`, so legality failures reported per action (by index)
+    can be traced back to what the LLM wrote."""
+    if not hasattr(schedule, 'action_transfs'):
+        schedule.action_transfs = []
+    schedule.action_transfs.append(transf)
+
 def validate_optim_and_add_to_schedule(prev_schedule, new_optim, llm_transfs):
     new_optim.initialize_action_for_tree(prev_schedule.tree)
     assert is_new_optim_valid(prev_schedule, new_optim, llm_transfs)
-    prev_schedule.add_optimizations([new_optim])
+    _record_action_transf(prev_schedule, llm_transfs[-1])
+    try:
+        prev_schedule.add_optimizations([new_optim])
+    except tiramisu_actions.CannotApplyException as e:
+        # The schedule built so far is illegal (see get_compiler_response).
+        e.action_transfs = list(prev_schedule.action_transfs)
+        raise
     return prev_schedule
 
 def extract_transformation_commands(message):
