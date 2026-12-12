@@ -60,6 +60,7 @@ All settings live in `config.yaml`. String values may reference environment vari
 | `nb_exec_init` / `min_runs_scheds` / `max_runs_scheds` / `time_budget_factor_scheds` | Execution-measurement budgets. |
 | `temperature` / `top_p` / `nb_responses` / `enable_thinking` | LLM sampling settings. Not sent to Claude (see above); they still appear in the experiment folder name. |
 | `use_response_lookup` | Reuse cached compiler feedback for previously-seen schedules. Set to `false` to force fresh feedback for every schedule (e.g. when comparing feedback wording or running independent stochastic runs). The numeric caches (initial execution time, skewing factors) are always kept. |
+| `detailed_illegality` | Explain why an illegal schedule is illegal: the violated dependency (type, buffer and a concrete pair of iterations, plus the loop of the transformed nest where their order flips), the dependency a parallelized loop carries, or the transformation the compiler rejected. Off by default, so the plain message stays available as a baseline. Needs the TiraLib, TiraLibCPP and Tiramisu builds that report legality violations. |
 | `localize_illegality` | When an illegal schedule combines several transformations, legality-check each one on its own to point out the culprit. Off by default (one extra legality check per component). |
 | `experiment_name` | Base experiment name, used when `--experiment-name` is not given. |
 
