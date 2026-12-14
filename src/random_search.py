@@ -11,9 +11,10 @@ Search procedure (a random walk over schedules):
   - At each step, every transformation that can be appended to the current
     schedule is enumerated, one is drawn at random, and the extended schedule is
     sent to Tiramisu.
-  - If Tiramisu reports it as illegal (or it is invalid / crashes), it is dropped:
-    it is never drawn again and the walk stays where it was. Only legal schedules
-    are executed and become the base for further extensions.
+  - If Tiramisu reports it as illegal (or it is invalid / crashes, or runs but its
+    output differs from the original program's), it is dropped: it is never drawn
+    again and the walk stays where it was. Only legal schedules are executed, and
+    only those with a correct output become the base for further extensions.
   - The walk restarts from the empty schedule with probability `restart_prob`
     after each executed schedule, or when a schedule reaches `max_schedule_length`
     transformations. When the current schedule has no untried extensions left, it
@@ -204,7 +205,7 @@ def run_random_search(tiramisu_program, annots, compute_blocks_IDs, initial_exec
             executed_list.append(candidate)
             current = '' if rng.random() < cfg["restart_prob"] else candidate
         else:
-            # Illegal / crashed: kept in explored_scheds for statistics, but never drawn
+            # Illegal / crashed / wrong output: kept in explored_scheds for statistics, but never drawn
             # again nor extended; the walk stays on the current schedule.
             tree_cache.pop(candidate, None)
 

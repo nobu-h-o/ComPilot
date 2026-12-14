@@ -83,13 +83,21 @@ os.environ['LOCALIZE_ILLEGALITY'] = "1" if config.get("localize_illegality", Fal
 # the transformation the compiler rejected (see compilot_utils.DETAILED_ILLEGALITY).
 # Off by default so the plain message stays available as a baseline.
 os.environ['DETAILED_ILLEGALITY'] = "1" if config.get("detailed_illegality", False) else "0"
+# Check every schedule that runs against the unoptimized program's output and
+# reject it ('wrong' outcome) when the results differ (see
+# compilot_utils.VERIFY_OUTPUT). On by default: without it, a schedule the
+# compiler mis-transforms can report a large but meaningless speedup.
+os.environ['VERIFY_OUTPUT'] = "1" if config.get("verify_output", True) else "0"
+os.environ['VERIFY_RTOL'] = str(config.get("verify_rtol", 1e-6))
+os.environ['VERIFY_ATOL'] = str(config.get("verify_atol", 1e-9))
 
 import compilot_utils
 from compilot_utils import (
     TiramisuProgram, Schedule, check_in_lookup_file, update_lookup_file,
     annots_to_c_prog, initialize_conversation, print_compiler_message,
     print_llm_message, get_LLM_response, extract_transformation_commands,
-    get_compiler_response, build_compact_message, get_compact_LLM_response, logger
+    get_compiler_response, build_compact_message, get_compact_LLM_response, logger,
+    init_reference_outputs, VERIFY_OUTPUT,
 )
 from prompts import (
     system_instructions, start_exploration_message, continue_optimization_messages,
@@ -234,6 +242,8 @@ for benchmark_path in benchmark_paths:
             initial_exec_time=min(schedule.execute(nb_exec_init))
             update_lookup_file('', tiramisu_program.name, 'initial_exec', initial_exec_time)
         print(initial_exec_time)
+        # The original program's output, which every schedule that runs must reproduce.
+        reference_nonfinite = init_reference_outputs(tiramisu_program) if VERIFY_OUTPUT else None
         annots = tiramisu_program.annotations
 
         loop_nest_str, new_loop_names_map, compute_blocks_IDs = annots_to_c_prog(annots, True)
@@ -298,7 +308,7 @@ for benchmark_path in benchmark_paths:
                 print_llm_message(1, full_message) # program analysis
                 analysis = full_message  # frozen once; reused by every compact-mode turn
 
-                explored_scheds = [] # list of tuples (llm_sched_str, outcome_type={'ran', 'illegal', 'crash', 'invalid'}, is_lookedup:Bool, outcome_data:{exec_time if ran, crash exception str if crashed, None if illegal}, log_reason:str)
+                explored_scheds = [] # list of tuples (llm_sched_str, outcome_type={'ran', 'wrong', 'illegal', 'crash', 'invalid'}, is_lookedup:Bool, outcome_data:{exec_time if ran or wrong, crash exception str if crashed, None if illegal}, log_reason:str)
 
                 if compact_mode:
                     # Ask for the first suggestion via a single self-contained message
@@ -410,8 +420,9 @@ for benchmark_path in benchmark_paths:
             sched_str, outcome, is_lookup, data = sched[:4]
             explored_schedules_json.append({
                 "schedule": sched_str,
-                "outcome": outcome,  # 'ran' | 'invalid' | 'illegal' | 'crash'
-                "execution_time": data if outcome == "ran" else None
+                "outcome": outcome,  # 'ran' | 'wrong' | 'invalid' | 'illegal' | 'crash'
+                # A 'wrong' schedule's time is kept for analysis; it never counts as a speedup.
+                "execution_time": data if outcome in ("ran", "wrong") else None
             })
 
         with open(f'{results_dir}/live_results_{experiment_name}.csv','a+') as f:
@@ -444,6 +455,13 @@ for benchmark_path in benchmark_paths:
             "Optimization_time": optim_time,
             "token_usage": total_tokens_usage,
             "Best_schedule": best_json_sched,
+            "Output_verification": {
+                "enabled": VERIFY_OUTPUT,
+                "nb_wrong": sum(1 for s in explored_scheds if s[1] == 'wrong'),
+                # NaN/inf count per buffer of the original program's output, where
+                # the check is weaker; empty when all values are finite.
+                "reference_nonfinite": reference_nonfinite,
+            },
             "program_annotation": annots
         }
         with open(per_bench_results_json, 'w') as f:
