@@ -13,6 +13,9 @@
 # still leaves balanced data.
 #
 # Usage: ./run_full_run.sh [run_folder_name]
+#   Environment: VANILLA_REF / DISTEXP_REF (code of each variant), REPS (default 3),
+#   BENCH_DIR (kernel folder, default benchmarks/polybench/MEDIUM/; e.g.
+#   benchmarks/polybench_medium5/ for a quick 5-kernel comparison)
 #   ./run_full_run.sh                       -> new folder results/full_run_<date>_<time>/
 #   ./run_full_run.sh full_run_20261212_2000 -> resume that run (finished kernels are skipped,
 #                                              an interrupted kernel resumes from its checkpoint)
@@ -32,6 +35,7 @@ REPO="$PWD"
 VANILLA_REF="${VANILLA_REF:-vanilla}"
 DISTEXP_REF="${DISTEXP_REF:-main}"
 REPS="${REPS:-3}"
+BENCH_DIR="$(realpath "${BENCH_DIR:-benchmarks/polybench/MEDIUM/}")/"
 VARIANTS=(vanilla distexp_detailedfeedback-off distexp_detailedfeedback-on)
 
 RUN_NAME="${1:-full_run_$(date +%Y%m%d_%H%M)}"
@@ -43,7 +47,7 @@ if [ -z "${COMPILOT_DETACHED:-}" ] && [ "${DETACH:-1}" != 0 ]; then
     LOG="$RUN_DIR/run.log"
     SESSION="${RUN_NAME//[.:]/_}"
     CMD="$(printf '%q ' env COMPILOT_DETACHED=1 PYTHONUNBUFFERED=1 VANILLA_REF="$VANILLA_REF" \
-        DISTEXP_REF="$DISTEXP_REF" REPS="$REPS" "./$(basename "$0")" "$RUN_NAME")"
+        DISTEXP_REF="$DISTEXP_REF" REPS="$REPS" BENCH_DIR="$BENCH_DIR" "./$(basename "$0")" "$RUN_NAME")"
     if tmux has-session -t "=$SESSION" 2> /dev/null; then
         echo "tmux session '$SESSION' already exists; is this run already going?" >&2
         echo "Attach with: tmux attach -t $SESSION" >&2
@@ -84,12 +88,12 @@ setup_worktree "$RUN_DIR/code/distexp" "$DISTEXP_REF"
 for v in "${VARIANTS[@]}"; do
     cfg="$RUN_DIR/configs/$v.yaml"
     [ -f "$cfg" ] && continue
-    "$PYTHON" - "$(code_dir_of "$v")/config.yaml" "$cfg" "$v" "$REPO" "$RUN_DIR" <<'EOF'
+    "$PYTHON" - "$(code_dir_of "$v")/config.yaml" "$cfg" "$v" "$REPO" "$RUN_DIR" "$BENCH_DIR" <<'EOF'
 import sys, yaml
-src, dst, variant, repo, run_dir = sys.argv[1:]
+src, dst, variant, repo, run_dir, bench_dir = sys.argv[1:]
 cfg = yaml.safe_load(open(src))
 cfg.pop("search_mode", None)
-cfg["benchmarks_dir"] = f"{repo}/benchmarks/polybench/MEDIUM/"
+cfg["benchmarks_dir"] = bench_dir
 cfg["tiralib_dir"] = f"{repo}/TiraLib/"
 cfg["base_results_dir"] = run_dir
 cfg["lookup_dir_suffix"] = variant          # -> code/<version>/lookup_dir_<variant>/
@@ -106,8 +110,12 @@ if [ ! -f "$RUN_DIR/manifest.txt" ]; then
         echo "Started:  $(date '+%Y-%m-%d %H:%M:%S %Z')"
         echo "Host:     $(hostname)  ($(lscpu | sed -n 's/^Model name: *//p'), $(nproc) online CPUs)"
         echo "Reps:     $REPS"
+        echo "Kernels:  $BENCH_DIR"
         echo "vanilla code:  $VANILLA_REF @ $(git -C "$RUN_DIR/code/vanilla" rev-parse --short HEAD)"
         echo "distexp code:  $DISTEXP_REF @ $(git -C "$RUN_DIR/code/distexp" rev-parse --short HEAD)"
+        for dep in TiraLib TiraLibCPP tiramisu; do
+            [ -d "$REPO/$dep/.git" ] && echo "$dep:  $(git -C "$REPO/$dep" rev-parse --abbrev-ref HEAD) @ $(git -C "$REPO/$dep" rev-parse --short HEAD)"
+        done
         echo "Variants:"
         echo "  vanilla                       vanilla code"
         echo "  distexp_detailedfeedback-off  distexp code, detailed_illegality: false"
@@ -157,7 +165,7 @@ for rep in $(seq 1 "$REPS"); do
         # A failed experiment should not abort the remaining ones; re-running this
         # script with the same folder name resumes whatever is unfinished.
         ( cd "$(code_dir_of "$v")" && \
-          BENCHMARKS_DIR="$REPO/benchmarks/polybench/MEDIUM/" \
+          BENCHMARKS_DIR="$BENCH_DIR" \
           "$PYTHON" src/compilot.py --config "$RUN_DIR/configs/$v.yaml" --experiment-name "$name" ) \
           || echo "[WARN] $name exited with status $?; continuing"
         if ! failed_kernels check "$name"; then
