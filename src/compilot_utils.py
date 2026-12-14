@@ -6,7 +6,8 @@ Everything the driver (compilot.py) needs, grouped by concern:
     turning malformed proposals into precise validity errors before any compiler
     call (InvalidScheduleError);
   - running the compiler backend and turning each outcome (invalid / illegal /
-    crash / ran) into concise, actionable feedback;
+    crash / wrong / ran) into concise, actionable feedback, where a schedule
+    that runs is checked against the unoptimized program's output;
   - a small on-disk cache of results for previously seen schedules;
   - the LLM client and the two interaction formats (conversational and compact).
 """
@@ -22,6 +23,7 @@ import sys
 from filelock import FileLock
 import traceback
 import json
+import tempfile
 
 import numpy as np
 import openai
@@ -315,6 +317,16 @@ RESPONSE_LOOKUP_ENABLED = os.getenv("USE_RESPONSE_LOOKUP", "1") != "0"
 # feedback but costs one extra legality check per component, which is noticeable
 # on large programs, so it is off by default. Controlled by LOCALIZE_ILLEGALITY.
 LOCALIZE_ILLEGALITY = os.getenv("LOCALIZE_ILLEGALITY", "0") == "1"
+
+# Check that every schedule that runs computes what the original program does:
+# both are run once on the same deterministic inputs and all their input/output
+# buffers are compared (see init_reference_outputs and compare_outputs). A
+# schedule whose output differs gets the outcome 'wrong' and never counts as a
+# speedup. Values a, b (b from the original) match when
+# |a - b| <= VERIFY_ATOL + VERIFY_RTOL * |b|. Controlled by VERIFY_OUTPUT.
+VERIFY_OUTPUT = os.getenv("VERIFY_OUTPUT", "1") == "1"
+VERIFY_RTOL = float(os.getenv("VERIFY_RTOL", "1e-6"))
+VERIFY_ATOL = float(os.getenv("VERIFY_ATOL", "1e-9"))
 
 logger = logging.getLogger(__name__)
 console_handler = logging.StreamHandler()
@@ -683,7 +695,7 @@ def check_in_lookup_file(llm_sched_str, prog_name, query_type):
 
 def update_lookup_file(llm_sched_str, prog_name, query_type, value):
     # value should be of the format 
-    #   (compliler_response_str, outcome_type={'ran', 'illegal', 'crashed'},  outcome_data:{exec_time if ran, crash exception str if crashed, None if illegal}) if query_type==compiler_responses
+    #   (compliler_response_str, outcome_type={'ran', 'wrong', 'illegal', 'invalid', 'crash'},  outcome_data:{exec_time if ran or wrong, crash exception str if crashed, None if illegal}, log_reason[, detailed[, verified]]) if query_type==compiler_responses (see _is_stale_entry)
     #   exec_time as float if query_type==compiler_responses
     #   skewing_sols_tuple if query_type==skewing_solver and solutions exist, else 'Not found'
     assert query_type in ['initial_exec', 'compiler_responses', 'skewing_solver']
@@ -702,7 +714,9 @@ def update_lookup_file(llm_sched_str, prog_name, query_type, value):
         normalized_llm_sched_str = llm_sched_str.replace(' ', '').replace('`','')
         if query_type == 'initial_exec':
             lookup_dict[query_type] = value
-        elif normalized_llm_sched_str in lookup_dict[query_type]:
+        elif (normalized_llm_sched_str in lookup_dict[query_type]
+              and not (query_type == 'compiler_responses'
+                       and _is_stale_entry(lookup_dict[query_type][normalized_llm_sched_str]))):
             # Entry already present: two parallel runs collided on the same new
             # schedule. Keep the existing value (idempotent).
             pass
@@ -710,6 +724,22 @@ def update_lookup_file(llm_sched_str, prog_name, query_type, value):
             lookup_dict[query_type][normalized_llm_sched_str] = value
         with open(prog_lookup_file, 'wb') as f:
             pickle.dump(lookup_dict, f)
+
+def _is_stale_entry(entry):
+    """Whether a cached compiler response was written under settings that change
+    its outcome, so it must not be reused: the schedule is run again and the entry
+    rewritten. Entries are (message, outcome_type, outcome_data, log_reason
+    [, detailed[, verified]]); older entries lack the flags.
+      - 'ran' that was never checked against the original program's output, when
+        VERIFY_OUTPUT is on;
+      - 'wrong' when VERIFY_OUTPUT is off, so the schedule is timed as before."""
+    outcome_type = entry[1]
+    if outcome_type == 'ran':
+        verified = entry[5] if len(entry) > 5 else False
+        return VERIFY_OUTPUT and not verified
+    if outcome_type == 'wrong':
+        return not VERIFY_OUTPUT
+    return False
 
 # --- Compiler backend and feedback generation ---
 def _localize_illegality(llm_sched_str, tiramisu_program, annots, compute_blocks_IDs):
@@ -742,6 +772,97 @@ def _localize_illegality(llm_sched_str, tiramisu_program, annots, compute_blocks
     return ''
 
 
+# --- Output verification (VERIFY_OUTPUT) ---
+# TiraLib's timing wrapper, given a file path, first runs the program once on
+# deterministic inputs that vary from element to element and writes all its
+# input/output buffers there, then times it as usual. The unoptimized program's
+# buffers are the reference every schedule that runs is compared with.
+
+class OutputVerificationError(Exception):
+    """The program's output could not be obtained for comparison."""
+
+
+def _output_dump_path(tiramisu_program):
+    """A fresh absolute path in TiraLib's workspace for the wrapper to write to."""
+    fd, path = tempfile.mkstemp(prefix=f'{tiramisu_program.temp_files_identifier}_',
+                                suffix='_output.bin',
+                                dir=os.path.abspath(BaseConfig.base_config.workspace))
+    os.close(fd)
+    os.remove(path)  # the wrapper creates it; a missing file means it did not run
+    return path
+
+
+def _load_outputs(path, tiramisu_program):
+    """Split the wrapper's dump into one flat float64 array per I/O buffer."""
+    if not Path(path).is_file():
+        raise OutputVerificationError(
+            'the program wrote no output to compare. TiraLib must come from the '
+            'output-verification branch, whose timing wrapper writes it')
+    data = np.fromfile(path, dtype=np.float64)
+    sizes = [int(np.prod([int(d) for d in dims])) for dims in tiramisu_program.buffer_sizes]
+    if data.size != sum(sizes):
+        raise OutputVerificationError(
+            f'the program wrote {data.size} values, expected {sum(sizes)}')
+    return dict(zip(tiramisu_program.IO_buffer_names, np.split(data, np.cumsum(sizes)[:-1])))
+
+
+def execute_and_get_outputs(schedule, tiramisu_program, **execute_kwargs):
+    """Schedule.execute, also returning the program's output buffers (by name)
+    from its run on the verification inputs."""
+    path = _output_dump_path(tiramisu_program)
+    try:
+        exec_times = schedule.execute(verify_output_file=path, **execute_kwargs)
+        outputs = _load_outputs(path, tiramisu_program)
+    finally:
+        Path(path).unlink(missing_ok=True)
+    return exec_times, outputs
+
+
+def init_reference_outputs(tiramisu_program):
+    """Run the unoptimized program once and keep its outputs, which every schedule
+    that runs is compared with, on `tiramisu_program.reference_outputs`. Returns
+    the number of non-finite (NaN/inf) values per buffer that has any: there the
+    comparison only checks that the schedule gives the same non-finite value."""
+    _, outputs = execute_and_get_outputs(Schedule(tiramisu_program), tiramisu_program, min_runs=1)
+    tiramisu_program.reference_outputs = outputs
+    nonfinite = {name: int((~np.isfinite(values)).sum())
+                 for name, values in outputs.items() if not np.isfinite(values).all()}
+    if nonfinite:
+        logger.warning(f'Reference output of {tiramisu_program.name} has non-finite values '
+                       f'{nonfinite}; output verification is weaker for those buffers.')
+    return nonfinite
+
+
+def _buffer_label(buffer_name, annots):
+    """The buf_<id> name the LLM sees for a buffer (as in annots_to_c_prog)."""
+    info = (annots or {}).get('buffers', {}).get('buffers_info', {}).get(buffer_name)
+    return f'buf_{info["buffer_id"]}' if info and 'buffer_id' in info else buffer_name
+
+
+def compare_outputs(outputs, reference, annots):
+    """Compare a schedule's output buffers with the original program's. Returns
+    None when they match, else a description of every buffer that differs."""
+    differences = []
+    for name, expected in reference.items():
+        actual = outputs[name]
+        wrong = ~np.isclose(actual, expected, rtol=VERIFY_RTOL, atol=VERIFY_ATOL, equal_nan=True)
+        nb_wrong = int(wrong.sum())
+        if not nb_wrong:
+            continue
+        description = f'{_buffer_label(name, annots)}: {nb_wrong} of {expected.size} values differ'
+        both_finite = wrong & np.isfinite(actual) & np.isfinite(expected)
+        if both_finite.any():
+            errors = np.abs(actual - expected)
+            errors[~both_finite] = -1
+            worst = int(np.argmax(errors))
+            description += (f' (largest difference {errors[worst]:.4g}: got {actual[worst]:.6g}, '
+                            f'expected {expected[worst]:.6g})')
+        else:
+            description += ' (NaN or infinite values)'
+        differences.append(description)
+    return '; '.join(differences) if differences else None
+
+
 def _derive_log_reason(outcome_type, outcome_data, initial_exec_time):
     """Short, display-ready factual outcome for the compact exploration log. Used
     for the 'ran' branch and to render legacy cache entries that predate the stored
@@ -755,17 +876,22 @@ def _derive_log_reason(outcome_type, outcome_data, initial_exec_time):
         return f'invalid: {outcome_data}'
     if outcome_type == 'illegal':
         return "illegal: violates the program's data dependencies"
+    if outcome_type == 'wrong':
+        return 'wrong output: ran but its result differs from the original program'
     return 'crashed: compiler crash'  # outcome_type == 'crash'
 
 
 def get_compiler_response(llm_sched_str, tiramisu_program, annots, compute_blocks_IDs, initial_exec_time, explored_scheds, min_runs=10, max_runs=None, time_budget=None):
     # Each explored schedule is recorded as a 5-tuple:
     #   (sched_str, outcome_type, is_lookedup, outcome_data, log_reason)
-    # `outcome_data` keeps the raw datum (exec time / error message / traceback);
+    # outcome_type is 'ran', 'wrong' (ran, but its output differs from the original
+    # program's; only with VERIFY_OUTPUT), 'illegal', 'invalid' or 'crash'.
+    # `outcome_data` keeps the raw datum (exec time if it ran / error message / traceback);
     # `log_reason` is a short, display-ready factual outcome used by the compact-mode
     # exploration log (guidance is added once, not repeated per entry).
     prog_name = tiramisu_program.name
-    if (lookup_res := check_in_lookup_file(llm_sched_str, prog_name, 'compiler_responses')) != 'Not found':
+    if ((lookup_res := check_in_lookup_file(llm_sched_str, prog_name, 'compiler_responses')) != 'Not found'
+            and not _is_stale_entry(lookup_res)):
         logger.debug(f'Response for {llm_sched_str} retrieved from lookup.')
         message, outcome_type, outcome_data = lookup_res[:3]
         reason = lookup_res[3] if len(lookup_res) > 3 else _derive_log_reason(outcome_type, outcome_data, initial_exec_time)
@@ -810,8 +936,28 @@ def get_compiler_response(llm_sched_str, tiramisu_program, annots, compute_block
         return message
     if is_legal:
         try:
-            exec_time = min(schedule.execute(min_runs=min_runs,max_runs=max_runs,time_budget=time_budget))
+            exec_kwargs = dict(min_runs=min_runs, max_runs=max_runs, time_budget=time_budget)
+            if VERIFY_OUTPUT:
+                exec_times, outputs = execute_and_get_outputs(schedule, tiramisu_program, **exec_kwargs)
+                differences = compare_outputs(outputs, tiramisu_program.reference_outputs, annots)
+            else:
+                exec_times, differences = schedule.execute(**exec_kwargs), None
+            exec_time = min(exec_times)
             speedup = initial_exec_time/exec_time
+
+            if differences is not None:
+                reason = _derive_log_reason('wrong', exec_time, initial_exec_time)
+                explored_scheds.append((llm_sched_str, 'wrong', False, exec_time, reason))
+                message = (f'"{llm_sched_str}" ran, but its result is wrong: on the same inputs as the '
+                           f'original program, {differences}. The compiler did not transform the program '
+                           f'correctly, so this schedule is rejected and its time ({round(speedup,2)}x) '
+                           f'does not count. Do not build on it: drop or change the transformations that '
+                           f'cause it.')
+                logger.warning(message)
+                update_lookup_file(llm_sched_str, prog_name, 'compiler_responses',
+                                   (message, 'wrong', exec_time, reason, None, True))
+                return message
+
             reason = _derive_log_reason('ran', exec_time, initial_exec_time)
             explored_scheds.append((llm_sched_str, 'ran', False, exec_time, reason))
 
@@ -820,7 +966,8 @@ def get_compiler_response(llm_sched_str, tiramisu_program, annots, compute_block
             else:
                 message = f'{llm_sched_str} ran successfully: speedup {round(speedup,2)}x (slowdown {round(1/speedup,2)}x).'
 
-            update_lookup_file(llm_sched_str, prog_name, 'compiler_responses', (message, 'ran', exec_time, reason))
+            update_lookup_file(llm_sched_str, prog_name, 'compiler_responses',
+                               (message, 'ran', exec_time, reason, None, VERIFY_OUTPUT))
             return message
 
         except ScheduleExecutionCrashed as e:
