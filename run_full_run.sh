@@ -19,7 +19,9 @@
 #   benchmarks/polybench_medium5/ for a quick 5-kernel comparison)
 #   ./run_full_run.sh                       -> new folder results/full_run_<date>_<time>/
 #   ./run_full_run.sh full_run_20261212_2000 -> resume that run (finished kernels are skipped,
-#                                              an interrupted kernel resumes from its checkpoint)
+#                                              an interrupted kernel resumes from its checkpoint);
+#                                              REPS, VARIANTS and BENCH_DIR are remembered, and
+#                                              REPS / VARIANTS can be overridden, e.g. to add reps
 # Model and other settings come from the code's config.yaml; only the paths, cache
 # folder, extended_transformations and detailed_illegality are overridden.
 #
@@ -27,6 +29,7 @@
 #   <variant>_rep<N>_<model>_T1_TP1_L30_wT/results_<variant>_rep<N>_....json   per-run results
 #   code/                      git worktree of the code all variants run (+ their lookup caches)
 #   configs/<variant>.yaml     the exact config used
+#   settings.sh                REPS, VARIANTS and BENCH_DIR, read back when resuming
 #   manifest.txt               commit, machine, start time
 #   run.log                    full console output
 set -euo pipefail
@@ -36,16 +39,27 @@ REPO="$PWD"
 CODE_REF="${CODE_REF:-HEAD}"
 # Branch name for the manifest (CODE_REF is pinned to a commit before detaching).
 CODE_LABEL="${CODE_LABEL:-$( [ "$CODE_REF" = HEAD ] && git rev-parse --abbrev-ref HEAD || echo "$CODE_REF")}"
-REPS="${REPS:-3}"
-BENCH_DIR="$(realpath "${BENCH_DIR:-benchmarks/polybench/MEDIUM/}")/"
+
+RUN_NAME="${1:-full_run_$(date +%Y%m%d_%H%M)}"
+RUN_DIR="$REPO/results/$RUN_NAME"
+
+# Resuming: settings not given in the environment come from the run itself.
+SETTINGS="$RUN_DIR/settings.sh"
+SAVED_REPS="" SAVED_VARIANTS="" SAVED_BENCH_DIR=""
+# shellcheck disable=SC1090
+[ -f "$SETTINGS" ] && . "$SETTINGS"
+REPS="${REPS:-${SAVED_REPS:-3}}"
+VARIANTS="${VARIANTS:-$SAVED_VARIANTS}"
+BENCH_DIR="$(realpath "${BENCH_DIR:-${SAVED_BENCH_DIR:-benchmarks/polybench/MEDIUM/}}")/"
+if [ -n "$SAVED_BENCH_DIR" ] && [ "$BENCH_DIR" != "$SAVED_BENCH_DIR" ]; then
+    echo "$RUN_NAME was started with BENCH_DIR=$SAVED_BENCH_DIR; use a new run folder for other kernels." >&2
+    exit 1
+fi
 ALL_VARIANTS="vanilla distexp feedback distexp_feedback"
 read -r -a VARIANTS <<< "${VARIANTS:-$ALL_VARIANTS}"
 for v in "${VARIANTS[@]}"; do
     case " $ALL_VARIANTS " in *" $v "*) ;; *) echo "Unknown variant '$v' (known: $ALL_VARIANTS)" >&2; exit 1 ;; esac
 done
-
-RUN_NAME="${1:-full_run_$(date +%Y%m%d_%H%M)}"
-RUN_DIR="$REPO/results/$RUN_NAME"
 
 if [ -d "$RUN_DIR/code/distexp" ] || [ -d "$RUN_DIR/code/vanilla" ]; then
     echo "$RUN_DIR was started by the older 3-variant script (vanilla branch + distexp code)." >&2
@@ -77,6 +91,10 @@ fi
 PYTHON="$REPO/.venv/bin/python"
 [ -x "$PYTHON" ] || PYTHON=python
 mkdir -p "$RUN_DIR/code" "$RUN_DIR/configs"
+
+# Saved here, in the process that does the run, so a resume needs only the folder name.
+printf 'SAVED_REPS=%q\nSAVED_VARIANTS=%q\nSAVED_BENCH_DIR=%q\n' \
+    "$REPS" "${VARIANTS[*]}" "$BENCH_DIR" > "$SETTINGS"
 
 CODE_DIR="$RUN_DIR/code"
 

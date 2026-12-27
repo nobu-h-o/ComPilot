@@ -60,7 +60,7 @@ if random_mode:
     config["openai_api_key"] = config.get("openai_api_key") or "unused-random-search"
 
 if not config.get("openai_api_key"):
-    sys.exit("No API key configured: set ANTHROPIC_API_KEY (or GEMINI_API_KEY for Gemini) in your environment or in .env "
+    sys.exit("No API key configured: set GEMINI_API_KEY (or ANTHROPIC_API_KEY for Claude) in your environment or in .env "
              "(cp .env.example .env), or set openai_api_key in the config.")
 
 os.environ['OPENAI_API_KEY'] = config.get("openai_api_key", "<SET_OPENAI_API_KEY>")
