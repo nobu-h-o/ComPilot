@@ -65,6 +65,14 @@ temperature: 1
 nb_responses: 1
 enable_thinking: true          # enable the model's thinking mode (if supported by the endpoint)
 
+# Transformation space. true: the LLM may also use loop distribution (Distribute)
+# and array expansion (Expand), and the loop nest lists the temporary buffers that
+# Expand works on. false: only the original ComPilot transformations (Fuse,
+# Interchange, Parallelize, Tile2D, Tile3D, Unroll, Skew, Reverse), with the same
+# prompt as the `vanilla` branch; a schedule using Distribute/Expand is rejected
+# as invalid. Combine with detailed_illegality for the four comparison variants.
+extended_transformations: true
+
 # Reuse cached compiler feedback for previously-seen schedules. Set to false to
 # force freshly generated feedback for every schedule (useful when comparing
 # feedback wording or running independent stochastic runs). The numeric caches

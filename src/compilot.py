@@ -87,6 +87,11 @@ os.environ['DETAILED_ILLEGALITY'] = "1" if config.get("detailed_illegality", Fal
 # reject it ('wrong' outcome) when the results differ (see
 # compilot_utils.VERIFY_OUTPUT). On by default: without it, a schedule the
 # compiler mis-transforms can report a large but meaningless speedup.
+# Transformation space: with extended_transformations (default) the LLM may also
+# use loop distribution (Distribute) and array expansion (Expand); without it,
+# only the original ComPilot transformations (see compilot_utils.EXTENDED_TRANSFORMATIONS).
+config["extended_transformations"] = bool(config.get("extended_transformations", True))
+os.environ['EXTENDED_TRANSFORMATIONS'] = "1" if config["extended_transformations"] else "0"
 os.environ['VERIFY_OUTPUT'] = "1" if config.get("verify_output", True) else "0"
 os.environ['VERIFY_RTOL'] = str(config.get("verify_rtol", 1e-6))
 os.environ['VERIFY_ATOL'] = str(config.get("verify_atol", 1e-9))
@@ -100,10 +105,12 @@ from compilot_utils import (
     init_reference_outputs, VERIFY_OUTPUT,
 )
 from prompts import (
-    system_instructions, start_exploration_message, continue_optimization_messages,
+    build_system_instructions, start_exploration_message, continue_optimization_messages,
     compact_start_instruction, compact_next_instruction,
 )
 from random_search import run_random_search, resolve_random_config
+
+system_instructions = build_system_instructions(config["extended_transformations"])
 
 base_results_dir = config.get("base_results_dir", "./results")
 
@@ -133,7 +140,8 @@ else:
 # update experiment name with relevant params
 model_name = os.environ['LLM_ID'].split('/')[1] if '/' in os.environ['LLM_ID'] else os.environ['LLM_ID']
 if random_mode:
-    random_cfg = resolve_random_config(config.get("random_search"), max_llm_responses)
+    random_cfg = resolve_random_config(config.get("random_search"), max_llm_responses,
+                                       config["extended_transformations"])
     experiment_name = f"{base_experiment_name}_random_N{random_cfg['nb_schedules']}_S{random_cfg['seed']}"
 else:
     experiment_name = f"{base_experiment_name}_{model_name}_T{temperature}_TP{top_p}_L{min_nb_suggestions}_{'wT' if enable_thinking else 'woT'}"
