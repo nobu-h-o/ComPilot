@@ -2,9 +2,14 @@
 metrics (COMPILOT@T and typical best-of-K speedups).
 
 Usage: python evaluation/aggregate_json_results.py -r results/<experiment_dir> --k 5
+
+<experiment_dir> is either one experiment's folder holding results_<name>_run<N>.json
+files (from --run-id), or a run_full_run.sh folder holding one <variant>_rep<N>_<params>/
+folder per run; the latter is aggregated per variant, over its reps.
 """
 import argparse
 import json
+import re
 import numpy as np
 import pandas as pd
 from pathlib import Path
@@ -48,11 +53,23 @@ def aggregate_json_files(files_list):
     return full_dict
 
 
+def find_rep_groups(run_dir):
+    """The result files of a run_full_run.sh folder, as {variant: [rep 1, rep 2, ...]}."""
+    groups = {}
+    for d in run_dir.iterdir():
+        m = re.match(r'(.+)_rep(\d+)_', d.name)
+        file = d / f"results_{d.name}.json"
+        if m and file.is_file():
+            groups.setdefault(m.group(1), []).append((int(m.group(2)), file))
+    return {v: [f for _, f in sorted(reps)] for v, reps in sorted(groups.items())}
+
+
 def main():
     parser = argparse.ArgumentParser(description="Aggregate json results from COMPILOT explorations.")
     parser.add_argument('--results-dir', '-r', required=True, help="Path to the results directory")
     parser.add_argument('--num-runs', type=int, default=None, help="Force aggregation using exactly first N runs. Default uses all available runs.")
     parser.add_argument('--k', type=int, default=5, help="Value of K for typical best-of-K metric.")
+    parser.add_argument('--variants', nargs='+', default=None, help="For a run_full_run.sh folder: only aggregate these variants.")
     args = parser.parse_args()
 
     results_dir = Path(args.results_dir)
@@ -62,19 +79,43 @@ def main():
     experiment_name = results_dir.name
     # Find all json files matching the pattern
     files_list = sorted(list(results_dir.glob(f"results_{experiment_name}_run*.json")))
+    if files_list:
+        aggregate_experiment(experiment_name, files_list, results_dir, args)
+        return
+
+    groups = find_rep_groups(results_dir)
+    if not groups:
+        print(f"Error: No result files found for experiment {experiment_name} in {results_dir}.")
+        return
+    unknown = set(args.variants or []) - set(groups)
+    if unknown:
+        print(f"Error: No results for variant(s) {sorted(unknown)}; found: {list(groups)}.")
+        return
+    for variant in args.variants or groups:
+        aggregate_experiment(variant, groups[variant], results_dir, args)
+
+
+def aggregate_experiment(experiment_name, files_list, results_dir, args):
+    """Aggregate the runs in files_list, print the summary and save the per-benchmark CSV."""
     if args.num_runs is not None:
         if len(files_list) < args.num_runs:
             print(f"Warning: Found {len(files_list)} files, but requested {args.num_runs}.")
         files_list = files_list[:args.num_runs]
 
     num_runs = len(files_list)
-    if num_runs == 0:
-        print(f"Error: No result files found for experiment {experiment_name} in {results_dir}.")
-        return
-
     print(f"Aggregating {num_runs} run(s) for experiment {experiment_name}...")
     
     full_dict = aggregate_json_files(files_list)
+
+    # In an unfinished experiment some runs lack some benchmarks; the metrics need every run.
+    incomplete = sorted(b for b, d in full_dict.items() if len(d["explorations_list"]) < num_runs)
+    if incomplete:
+        print(f"Warning: leaving out {len(incomplete)} benchmark(s) not recorded in all {num_runs} runs: {', '.join(incomplete)}")
+        for b in incomplete:
+            del full_dict[b]
+    if not full_dict:
+        print("Error: no benchmark is recorded in every run.")
+        return
     
     timestamps_to_report = [5, 10, 15, 20, 25, 30]
     max_iteration = max(timestamps_to_report)

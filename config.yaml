@@ -96,7 +96,7 @@ detailed_illegality: false
 # input/output buffer is compared. A schedule whose output differs is reported to
 # the LLM as wrong and never counts as a speedup. Costs one extra run of each
 # schedule, plus one of the original program per benchmark. Needs TiraLib's
-# output-verification branch. Values a, b (b from the original program) match when
+# main branch (nobu-h-o fork). Values a, b (b from the original program) match when
 # |a - b| <= verify_atol + verify_rtol * |b|.
 verify_output: true
 verify_rtol: 1.0e-6

@@ -1093,7 +1093,7 @@ def _load_outputs(path, tiramisu_program):
     if not Path(path).is_file():
         raise OutputVerificationError(
             'the program wrote no output to compare. TiraLib must come from the '
-            'output-verification branch, whose timing wrapper writes it')
+            'main branch of the nobu-h-o fork, whose timing wrapper writes it')
     data = np.fromfile(path, dtype=np.float64)
     sizes = [int(np.prod([int(d) for d in dims])) for dims in tiramisu_program.buffer_sizes]
     if data.size != sum(sizes):

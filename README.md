@@ -24,11 +24,10 @@ Rejected proposals are returned with a concrete cause (unknown computation ID, o
 
 ComPilot drives the [Tiramisu](https://github.com/Tiramisu-Compiler/tiramisu) polyhedral compiler through **TiraLib**. Both must be built and available before running ComPilot.
 
-1. Build Tiramisu and TiraLib, and make sure TiraLib's `config.yaml` points to your Tiramisu install. ComPilot runs TiraLib in server mode, which also needs [TiraLibCPP](https://github.com/Tiramisu-Compiler/TiraLibCPP). By default `config.yaml` expects the three checkouts inside the repository root (`./tiramisu`, `./TiraLib`, `./TiraLibCPP`, all gitignored):
+1. Build Tiramisu and TiraLib, and make sure TiraLib's `config.yaml` points to your Tiramisu install. ComPilot runs TiraLib in server mode, which also needs TiraLibCPP. Use the forks, on their default branches: [Tiramisu](https://github.com/nobu-h-o/tiramisu) `master`, [TiraLib](https://github.com/nobu-h-o/TiraLib) `main` and [TiraLibCPP](https://github.com/nobu-h-o/TiraLibCpp) `main`. By default `config.yaml` expects the three checkouts inside the repository root (`./tiramisu`, `./TiraLib`, `./TiraLibCPP`, all gitignored):
    - **Tiramisu**: requires CMake ≥ 3.22, LLVM 14 (Halide at the pinned submodule commit is v14 and supports LLVM 12–15), ISL (vendored in `3rdParty/isl`), and Halide (`3rdParty/Halide` submodule). Check out the submodule at its pinned commit with `git submodule update --init 3rdParty/Halide`; `utils/scripts/install_submodules.sh` uses `--remote`, which pulls Halide `master` instead. Configure with `-DUSE_AUTO_SCHEDULER=TRUE` (TiraLib links `libtiramisu_auto_scheduler`) and install to a prefix, e.g. `cmake --install build --prefix tiramisu/install`.
    - **TiraLibCPP**: `cmake -S . -B build -DTIRAMISU_INSTALL=<tiramisu prefix> -DCMAKE_INSTALL_PREFIX=<prefix> && cmake --build build && cmake --install build`. The build needs Tiramisu's, Halide's and ISL's include directories on `CPATH` (`<tiramisu>/install/include`, `<tiramisu>/3rdParty/Halide/install/include`, `<tiramisu>/3rdParty/isl/build/include`) and their library directories on `LIBRARY_PATH` (`<tiramisu>/install/lib`, `<tiramisu>/3rdParty/Halide/install/lib`, `<tiramisu>/3rdParty/isl/build/lib`).
-   - **Distribution** (`Distribute`) needs the `distribution` branches of the [TiraLib](https://github.com/nobu-h-o/TiraLib) and [TiraLibCPP](https://github.com/nobu-h-o/TiraLibCpp) forks; upstream TiraLibCPP does not parse the `D(...)` schedule token, so every schedule using it would fail.
-   - **Array expansion** (`Expand`) needs the `expansion` branches of the [Tiramisu](https://github.com/nobu-h-o/tiramisu), TiraLib and TiraLibCPP forks (they include distribution). Tiramisu gains `function::expand_buffer_along_loop`, which gives each iteration of a loop its own copy of a temporary buffer and redirects every read and write of it; TiraLibCPP parses the `E(L<level>,comps=[...])` token that calls it. Rebuild and reinstall Tiramisu, then TiraLibCPP.
+   - **Why the forks**: they add what upstream lacks: loop distribution (`Distribute`), array expansion (`Expand`), the reasons behind an illegal schedule (`detailed_illegality`), the output dump used by `verify_output`, and a Tiramisu fix for unroll and parallel tags landing on the wrong loop. After updating Tiramisu, rebuild and reinstall it, then TiraLibCPP.
    - **TiraLib**: copy `config.yaml.example` to `config.yaml` and list the include/lib directories of Tiramisu, Halide, ISL and TiraLibCPP under `dependencies`.
 2. Install the Python dependencies (TiraLib requires `numpy<2`), ideally in a virtual environment:
    ```bash
@@ -36,20 +35,20 @@ ComPilot drives the [Tiramisu](https://github.com/Tiramisu-Compiler/tiramisu) po
    pip install -r requirements.txt
    ```
    The commands below assume this environment is active (or call `.venv/bin/python` directly).
-3. Set your API key: `cp .env.example .env` and fill in `ANTHROPIC_API_KEY` (or `GEMINI_API_KEY` if you switch `config.yaml` to Gemini).
+3. Set your API key: `cp .env.example .env` and fill in `GEMINI_API_KEY` (or `ANTHROPIC_API_KEY` if you switch `config.yaml` to Claude).
 4. Copy/edit `config.yaml` (see below) to match your setup.
 
 ---
 
 ## Configuration
 
-All settings live in `config.yaml`. String values may reference environment variables as `${VAR}` or `${VAR:-default}`; these are read from the shell or from a `.env` file in the repository root (see `.env.example`). By default ComPilot uses Claude (`claude-haiku-5-5`) through [Anthropic's OpenAI-compatible endpoint](https://platform.claude.com/docs/en/api/openai-sdk), with the key taken from `ANTHROPIC_API_KEY`. A commented-out Gemini block (`gemini-3.8-flash`, key from `GEMINI_API_KEY`) sits right below it in `config.yaml`; set `LLM_ID` / `LLM_BASE_URL` to point elsewhere. Provider quirks are handled in `compilot_utils._adapt_request_kwargs`: for Claude, `temperature`, `top_p` and `seed` are not sent (Claude 5 models reject non-default sampling values) and thinking stays on by default, so `enable_thinking` has no effect; for Gemini, `seed` and `chat_template_kwargs` are not sent.
+All settings live in `config.yaml`. String values may reference environment variables as `${VAR}` or `${VAR:-default}`; these are read from the shell or from a `.env` file in the repository root (see `.env.example`). By default ComPilot uses Gemini (`gemini-3.8-flash`) through Google's OpenAI-compatible endpoint, with the key taken from `GEMINI_API_KEY`. A commented-out Claude block (`claude-haiku-5-5` through [Anthropic's OpenAI-compatible endpoint](https://platform.claude.com/docs/en/api/openai-sdk), key from `ANTHROPIC_API_KEY`) sits right above it in `config.yaml`; set `LLM_ID` / `LLM_BASE_URL` to point elsewhere. Provider quirks are handled in `compilot_utils._adapt_request_kwargs`: for Claude, `temperature`, `top_p` and `seed` are not sent (Claude 5 models reject non-default sampling values) and thinking stays on by default, so `enable_thinking` has no effect; for Gemini, `seed` and `chat_template_kwargs` are not sent.
 
 | Key | Description |
 |---|---|
 | `llm_id` | Model id served by your OpenAI-compatible endpoint (e.g. `claude-haiku-5-5`, `gemini-3.8-flash`, `gpt-4o`, a local vLLM/Ollama model). |
 | `base_url` | Base URL of the OpenAI-compatible API. |
-| `openai_api_key` | API key for the endpoint (defaults to `${ANTHROPIC_API_KEY}`; any non-empty string for most local servers). |
+| `openai_api_key` | API key for the endpoint (defaults to `${GEMINI_API_KEY}`; any non-empty string for most local servers). |
 | `interaction_mode` | `conversational` (default) or `compact` — see [Interaction modes](#interaction-modes). |
 | `benchmarks_dir` | Directory of benchmark folders; each `<name>/` must contain `<name>_generator.cpp`. The PolyBench kernels (from Tiramisu, see [`benchmarks/README.md`](benchmarks/README.md)) are included in `benchmarks/polybench/<SIZE>/` for sizes MINI, SMALL, MEDIUM, LARGE, XLARGE. The default is the 5-kernel quick-test set `benchmarks/polybench_medium5/`; set the `BENCHMARKS_DIR` environment variable to use another directory. |
 | `tiralib_dir` | Path to a compiled TiraLib checkout. |
@@ -85,7 +84,7 @@ Tiramisu's legality check proves that a schedule respects the program's dependen
 
 With `verify_output: true` (the default), the feedback loop checks every schedule that runs. Once per benchmark, the original program is run on deterministic inputs that differ from element to element (values in [1, 2), with a dominant diagonal on square matrices so factorizations stay well defined) and all its input/output buffers are saved as the reference. Each schedule is then run once on the same inputs, before it is timed, and its buffers are compared with the reference. If any value differs beyond the tolerance, the schedule gets the outcome `wrong`: the model is told which buffers differ (`buf_N: K of M values differ`, with the largest difference) and that the schedule does not count, it never becomes the best schedule, and the random search does not build on it. Its time is still recorded in the results JSON, and each benchmark's entry has an `Output_verification` block with the number of `wrong` schedules and any NaN/inf values in the reference (where the check is weaker).
 
-This needs the `output-verification` branch of the [TiraLib fork](https://github.com/nobu-h-o/TiraLib), whose timing wrapper writes the buffers when asked; with an older TiraLib, the benchmark fails at setup with a message saying so. Cached `ran` results that were never verified are re-run rather than reused.
+This needs the [TiraLib fork](https://github.com/nobu-h-o/TiraLib) (`main`), whose timing wrapper writes the buffers when asked; with an older TiraLib, the benchmark fails at setup with a message saying so. Cached `ran` results that were never verified are re-run rather than reused.
 
 ## Random-search baseline (no LLM)
 
@@ -103,16 +102,16 @@ Two scripts at the repository root run the PolyBench MEDIUM kernels end to end, 
 
 ```bash
 cp .env.example .env    # first time only; fill in the API key for the model in config.yaml
-./run_medium5.sh        # 5 kernels (2mm, heat3d, symm, syr2k, trisolv), experiment "medium5_test"
-./run_medium30.sh       # all 30 MEDIUM kernels, experiment "medium30_test"
+./run_medium5.sh        # 5 kernels (2mm, heat3d, symm, syr2k, trisolv)
+./run_medium30.sh       # all 30 MEDIUM kernels
 ```
 
-The first argument sets the experiment name, and any further arguments are passed on to `src/compilot.py`, e.g. `./run_medium30.sh my_run --run-id 2`.
+Without a name, each invocation gets its own experiment, `medium5_<branch>_<commit>_<id>` or `medium30_<branch>_<commit>_<id>`, where `<id>` is the next unused number. To choose the name, or to resume an interrupted run, pass it as the first argument. Any further arguments are passed on to `src/compilot.py`, e.g. `./run_medium30.sh my_run --run-id 2`.
 
 The scripts choose the benchmarks through the `BENCHMARKS_DIR` environment variable, which `config.yaml` reads as `benchmarks_dir: "${BENCHMARKS_DIR:-./benchmarks/polybench_medium5/}"`. Running `compilot.py` directly without it uses the 5-kernel set:
 
 ```bash
-python src/compilot.py --experiment-name medium5_test
+python src/compilot.py --experiment-name my_medium5
 BENCHMARKS_DIR=./benchmarks/polybench/SMALL/ python src/compilot.py --experiment-name small_test   # another size
 ```
 
@@ -145,7 +144,7 @@ Runs are resumable out of the box. If a run is interrupted (crash, timeout, LLM 
 
 ## Output
 
-The experiment folder is named after the experiment name plus the model and main settings: `<experiment_name>_<model>_T<temperature>_TP<top_p>_L<min_nb_suggestions>_<wT|woT>` (with a `_compact` suffix in compact mode), e.g. `results/medium5_test_claude-haiku-5-5_T1_TP1_L30_wT/`. With `--run-id N`, all runs share that folder and each run's files get a `_runN` suffix. The folder contains:
+The experiment folder is named after the experiment name plus the model and main settings: `<experiment_name>_<model>_T<temperature>_TP<top_p>_L<min_nb_suggestions>_<wT|woT>` (with a `_compact` suffix in compact mode), e.g. `results/medium5_main_421b274_1_gemini-3.8-flash_T1_TP1_L30_wT/`. With `--run-id N`, all runs share that folder and each run's files get a `_runN` suffix. The folder contains:
 - `results_<name>.json` — full optimization dialogue, explored schedules, best schedule, timings, and token usage per benchmark (the API key is redacted from the saved configuration).
 - `live_results_<name>.csv` — one summary row per benchmark (initial and best execution time, best speedup, schedule counts, optimization time).
 - `params.json` (or `params_runN.json`) — the run's main parameters, model id and start time.
@@ -166,7 +165,7 @@ Because the metrics aggregate over independent runs, first produce several runs 
 python evaluation/aggregate_json_results.py -r results/<experiment folder> --k 5
 ```
 
-`-r` takes the full experiment folder (see [Output](#output)), which must contain `results_<name>_run*.json` files from `--run-id` runs.
+`-r` takes the full experiment folder (see [Output](#output)), which must contain `results_<name>_run*.json` files from `--run-id` runs. It also accepts a `run_full_run.sh` folder (e.g. `results/full_run_20261212_2028`), where the runs are separate `<variant>_rep<N>_...` folders: each variant is then aggregated over its reps and reported separately. `--variants` limits which ones.
 
 This prints a table of COMPILOT@T and COMPILOT_K@T over `T = 5, 10, ..., 30` and writes a per-benchmark CSV (`aggregate_results_*.csv`) alongside it. The benchmarks used in the paper are the [PolyBench](https://web.cse.ohio-state.edu/~pouchet.2/software/polybench/) kernels.
 
