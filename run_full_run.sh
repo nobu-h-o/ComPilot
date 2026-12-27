@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Full PolyBench MEDIUM comparison: 4 ComPilot variants x 3 repetitions x 30 kernels
-# (360 kernel optimizations), all run one after another so timings never overlap.
+# Full PolyBench MEDIUM comparison: 4 ComPilot variants x 5 repetitions x 30 kernels
+# (600 kernel optimizations; set REPS to change the repetitions), all run one after
+# another so timings never overlap.
 #
 #   vanilla            : original transformations, plain illegality feedback
 #   distexp            : + Distribute / Expand  (extended_transformations: true)
@@ -13,7 +14,7 @@
 # still leaves balanced data.
 #
 # Usage: ./run_full_run.sh [run_folder_name]
-#   Environment: CODE_REF (code to run, default HEAD), REPS (default 3),
+#   Environment: CODE_REF (code to run, default HEAD), REPS (default 5),
 #   VARIANTS (space-separated subset, default all four, e.g. "vanilla distexp"),
 #   BENCH_DIR (kernel folder, default benchmarks/polybench/MEDIUM/; e.g.
 #   benchmarks/polybench_medium5/ for a quick 5-kernel comparison)
@@ -48,7 +49,7 @@ SETTINGS="$RUN_DIR/settings.sh"
 SAVED_REPS="" SAVED_VARIANTS="" SAVED_BENCH_DIR=""
 # shellcheck disable=SC1090
 [ -f "$SETTINGS" ] && . "$SETTINGS"
-REPS="${REPS:-${SAVED_REPS:-3}}"
+REPS="${REPS:-${SAVED_REPS:-5}}"
 VARIANTS="${VARIANTS:-$SAVED_VARIANTS}"
 BENCH_DIR="$(realpath "${BENCH_DIR:-${SAVED_BENCH_DIR:-benchmarks/polybench/MEDIUM/}}")/"
 if [ -n "$SAVED_BENCH_DIR" ] && [ "$BENCH_DIR" != "$SAVED_BENCH_DIR" ]; then
@@ -67,7 +68,7 @@ if [ -d "$RUN_DIR/code/distexp" ] || [ -d "$RUN_DIR/code/vanilla" ]; then
     exit 1
 fi
 
-# Detach into tmux (like run_medium30.sh) so the ~1.5-day run survives SSH disconnects.
+# Detach into tmux (like run_medium30.sh) so the long run survives SSH disconnects.
 if [ -z "${COMPILOT_DETACHED:-}" ] && [ "${DETACH:-1}" != 0 ]; then
     mkdir -p "$RUN_DIR"
     LOG="$RUN_DIR/run.log"
