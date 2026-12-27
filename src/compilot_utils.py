@@ -336,6 +336,14 @@ VERIFY_OUTPUT = os.getenv("VERIFY_OUTPUT", "1") == "1"
 VERIFY_RTOL = float(os.getenv("VERIFY_RTOL", "1e-6"))
 VERIFY_ATOL = float(os.getenv("VERIFY_ATOL", "1e-9"))
 
+# Whether the transformation space includes loop distribution (Distribute) and
+# array expansion (Expand). Without them ComPilot offers the original
+# transformation set: the prompt does not mention them, the loop nest does not
+# list temporary buffers, and a schedule using them is rejected as invalid.
+# Controlled by EXTENDED_TRANSFORMATIONS.
+EXTENDED_TRANSFORMATIONS = os.getenv("EXTENDED_TRANSFORMATIONS", "1") == "1"
+EXTENDED_ONLY_TRANSFORMATIONS = ('Distribute', 'Expand')
+
 logger = logging.getLogger(__name__)
 console_handler = logging.StreamHandler()
 console_handler.setFormatter(
@@ -440,7 +448,7 @@ def annots_to_c_prog(program_annotations, anonymize_loop_names = False):
     temporaries = sorted(
         info['buffer_id'] for info in program_annotations['buffers']['buffers_info'].values()
         if info['argtype'] == 'temporary')
-    if temporaries:
+    if temporaries and EXTENDED_TRANSFORMATIONS:  # only Expand needs them
         lines.append('// Temporary buffers (internal to the program, neither inputs nor outputs): '
                      + ', '.join(f'buf_{b}' for b in temporaries))
 
@@ -478,6 +486,10 @@ def llm_sched_str_to_sched(llm_sched_str, program, program_annots, compute_block
                 f'Malformed command "{transf}": expected comp_ID.Transformation(args), '
                 f'e.g. comp00.Parallelize(L0). Combine transformations with "+".'
             )
+        if (disabled := _disabled_transformation(transf)) is not None:
+            raise InvalidScheduleError(
+                f'Unknown transformation "{disabled}" in "{transf}". Supported: '
+                f'{_supported_transformations_str()}.')
         comp_id, transf_inst = tuple(transf.split('.'))
         real_comp_name = _resolve_comp(comp_id, compute_blocks_IDs, transf)
         if transf_inst.lower().startswith('fuse'):
@@ -656,11 +668,26 @@ def llm_sched_str_to_sched(llm_sched_str, program, program_annots, compute_block
         else:
             transf_name = transf_inst.split('(')[0]
             raise InvalidScheduleError(
-                f'Unknown transformation "{transf_name}" in "{transf}". Supported: Fuse, '
-                f'Distribute, Expand, Interchange, Parallelize, Tile2D, Tile3D, Unroll, Skew, Reverse.')
+                f'Unknown transformation "{transf_name}" in "{transf}". Supported: '
+                f'{_supported_transformations_str()}.')
 
 
     return schedule
+
+def _supported_transformations_str():
+    names = ['Fuse', 'Distribute', 'Expand', 'Interchange', 'Parallelize', 'Tile2D',
+             'Tile3D', 'Unroll', 'Skew', 'Reverse']
+    if not EXTENDED_TRANSFORMATIONS:
+        names = [n for n in names if n not in EXTENDED_ONLY_TRANSFORMATIONS]
+    return ', '.join(names)
+
+def _disabled_transformation(transf):
+    """The name of the transformation in `transf` ("comp00.Distribute(L0)") if it
+    is outside the enabled transformation space, else None."""
+    if EXTENDED_TRANSFORMATIONS:
+        return None
+    name = transf.split('.', 1)[-1].split('(')[0]
+    return next((n for n in EXTENDED_ONLY_TRANSFORMATIONS if name.lower().startswith(n.lower())), None)
 
 def _temporary_buffers(program_annots):
     """Names of the buffers that are internal to the program (neither inputs nor
@@ -1159,6 +1186,21 @@ def get_compiler_response(llm_sched_str, tiramisu_program, annots, compute_block
     # `log_reason` is a short, display-ready factual outcome used by the compact-mode
     # exploration log (guidance is added once, not repeated per entry).
     prog_name = tiramisu_program.name
+    # A schedule using a transformation outside the enabled space is answered
+    # before the cache and never stored in it, so a lookup folder shared with a
+    # run of the other `extended_transformations` setting serves neither run the
+    # other's answer for Distribute/Expand schedules.
+    disabled = [(t, d) for t in llm_sched_str.replace(' ', '').replace('`', '').split('+')
+                if (d := _disabled_transformation(t)) is not None]
+    if disabled:
+        transf, name = disabled[0]
+        error = (f'Unknown transformation "{name}" in "{transf}". Supported: '
+                 f'{_supported_transformations_str()}.')
+        reason = f'invalid: {error}'
+        explored_scheds.append((llm_sched_str, 'invalid', False, error, reason))
+        message = f'Invalid schedule "{llm_sched_str}" (not applied). {error}'
+        logger.info(message)
+        return message
     if ((lookup_res := check_in_lookup_file(llm_sched_str, prog_name, 'compiler_responses')) != 'Not found'
             and not _is_stale_entry(lookup_res)):
         logger.debug(f'Response for {llm_sched_str} retrieved from lookup.')

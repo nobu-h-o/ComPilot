@@ -48,8 +48,9 @@ DEFAULTS = {
 }
 
 
-def resolve_random_config(random_cfg, max_llm_responses):
-    """Merge the user's `random_search` block over the defaults."""
+def resolve_random_config(random_cfg, max_llm_responses, extended_transformations=True):
+    """Merge the user's `random_search` block over the defaults. Without the
+    extended transformation space, Distribute and Expand are never drawn."""
     cfg = dict(DEFAULTS)
     cfg.update({k: v for k, v in (random_cfg or {}).items() if v is not None})
     if cfg["nb_schedules"] is None:
@@ -60,7 +61,8 @@ def resolve_random_config(random_cfg, max_llm_responses):
     if unknown:
         raise ValueError(f"random_search.transformations: unknown {sorted(unknown)}; "
                          f"supported: {list(ALL_TRANSFORMATIONS)}")
-    cfg["transformations"] = [t.lower() for t in cfg["transformations"]]
+    cfg["transformations"] = [t.lower() for t in cfg["transformations"]
+                              if extended_transformations or t.lower() not in ("distribute", "expand")]
     return cfg
 
 
